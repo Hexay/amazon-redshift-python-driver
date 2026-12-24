@@ -13,7 +13,6 @@ from redshift_connector.metadataAPIPostProcessor import MetadataAPIPostProcessor
 
 import redshift_connector
 from redshift_connector.config import (
-    ClientProtocolVersion,
     DbApiParamstyle,
     _client_encoding,
     table_type_clauses,
@@ -22,6 +21,10 @@ from redshift_connector.error import (
     MISSING_MODULE_ERROR_MSG,
     InterfaceError,
     ProgrammingError,
+)
+from redshift_connector.utils.type_utils import (
+    numeric_in_binary,
+    numeric_to_float_binary,
 )
 
 if TYPE_CHECKING:
@@ -380,22 +383,18 @@ class Cursor:
     @typing.no_type_check
     @functools.lru_cache()
     def truncated_row_desc(self: "Cursor"):
-        _data: typing.List[
-            typing.Optional[typing.Union[typing.Tuple[typing.Callable, int], typing.Tuple[typing.Callable]]]
-        ] = []
+        """Returns a (conversion function, scale) pair for each column. Scale is None unless the function takes it."""
+        _data: typing.List[typing.Tuple[typing.Callable, typing.Optional[int]]] = []
 
         for cidx in range(len(self.ps["row_desc"])):
-            if self._c._client_protocol_version == ClientProtocolVersion.BINARY and self.ps["row_desc"][cidx][
-                "type_oid"
-            ] in (1700,):
-                scale: int
+            func: typing.Callable = self.ps["input_funcs"][cidx]
+            scale: typing.Optional[int] = None
+            if func in (numeric_in_binary, numeric_to_float_binary):
                 if self.ps["row_desc"][cidx]["type_modifier"] != -1:
                     scale = (self.ps["row_desc"][cidx]["type_modifier"] - 4) & 0xFFFF
                 else:
                     scale = -4 & 0xFFFF
-                _data.append((self.ps["input_funcs"][cidx], scale))
-            else:
-                _data.append((self.ps["input_funcs"][cidx],))
+            _data.append((func, scale))
 
         return _data
 

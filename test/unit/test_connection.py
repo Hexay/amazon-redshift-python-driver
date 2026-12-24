@@ -1,4 +1,7 @@
+import io
+import logging
 import socket
+import struct
 import typing
 from collections import deque
 from decimal import Decimal
@@ -27,8 +30,16 @@ from redshift_connector.config import (
     min_int4,
     min_int8,
 )
+from redshift_connector.utils.oids import RedshiftOID
+from redshift_connector.utils.type_utils import (
+    int4_recv,
+    numeric_in,
+    numeric_in_binary,
+    numeric_to_float_binary,
+)
 from redshift_connector.utils.type_utils import py_types as PY_TYPES
 from redshift_connector.utils.type_utils import redshift_types as REDSHIFT_TYPES
+from redshift_connector.utils.type_utils import text_recv
 
 test_error_responses_data: typing.List[typing.Tuple[bytes, typing.Dict, typing.Type[Error]]] = [
     (
@@ -387,6 +398,71 @@ def test_socket_timeout_error() -> None:
 
 def mock_read(*args, **kwargs):
     return b""
+
+
+def data_row(*cells: typing.Optional[bytes]) -> bytes:
+    body: bytes = struct.pack("!h", len(cells))
+    for cell in cells:
+        body += struct.pack("!i", -1) if cell is None else struct.pack("!i", len(cell)) + cell
+    return b"D" + struct.pack("!i", len(body) + 4) + body
+
+
+@pytest.mark.parametrize("handler", ["handle_messages", "handle_messages_merge_socket_read"])
+@pytest.mark.parametrize(
+    "numeric_func, numeric_cell, exp_numeric",
+    [
+        (numeric_in_binary, struct.pack("!q", -12345), Decimal("-123.45")),
+        (numeric_to_float_binary, struct.pack("!q", -12345), -123.45),
+        (numeric_in, b"-123.45", Decimal("-123.45")),
+        (lambda data, offset, length: data[offset : offset + length], b"-123.45", b"-123.45"),
+    ],
+)
+def test_handle_messages_decodes_data_rows(handler, numeric_func, numeric_cell, exp_numeric) -> None:
+    funcs: typing.Tuple = (int4_recv, numeric_func, text_recv)
+    # numeric(18, 2)
+    row_desc: typing.List[typing.Dict] = [
+        {"type_oid": oid, "type_modifier": modifier}
+        for oid, modifier in (
+            (RedshiftOID.INTEGER, -1),
+            (RedshiftOID.NUMERIC, ((18 << 16) | 2) + 4),
+            (RedshiftOID.VARCHAR, 260),
+        )
+    ]
+    messages: io.BytesIO = io.BytesIO(
+        data_row(struct.pack("!i", 7), numeric_cell, b"abc")
+        + data_row(None, None, None)
+        + data_row(struct.pack("!i", -7), numeric_cell, b"")
+        + b"Z\x00\x00\x00\x05I"
+    )
+
+    mock_connection: Connection = Connection.__new__(Connection)
+    mock_connection._client_protocol_version = ClientProtocolVersion.BINARY.value
+    mock_connection._read = messages.read
+    mock_connection.message_types = {
+        b"D": mock_connection.handle_DATA_ROW,
+        b"Z": mock_connection.handle_READY_FOR_QUERY,
+    }
+    mock_cursor: Cursor = Cursor(mock_connection)
+    mock_cursor.ps = {"row_desc": row_desc, "input_funcs": funcs}
+
+    getattr(mock_connection, handler)(mock_cursor)
+
+    assert list(mock_cursor._cached_rows) == [[7, exp_numeric, "abc"], [None, None, None], [-7, exp_numeric, ""]]
+
+
+@pytest.mark.parametrize("handler", ["handle_messages", "handle_messages_merge_socket_read"])
+@pytest.mark.parametrize("level, exp_count", [(logging.DEBUG, 1), (logging.INFO, 0)])
+def test_handle_messages_logs_each_message_at_debug(handler, level, exp_count, caplog) -> None:
+    mock_connection: Connection = Connection.__new__(Connection)
+    mock_connection._read = io.BytesIO(b"Z\x00\x00\x00\x05I").read
+    mock_connection.message_types = {b"Z": mock_connection.handle_READY_FOR_QUERY}
+
+    with caplog.at_level(level, logger="redshift_connector.core"):
+        getattr(mock_connection, handler)(Cursor(mock_connection))
+
+    assert [r.getMessage() for r in caplog.records].count(
+        "Message received from BE with code b'Z' length 5 "
+    ) == exp_count
 
 
 def test_handle_messages_broken_pipe_blocking() -> None:

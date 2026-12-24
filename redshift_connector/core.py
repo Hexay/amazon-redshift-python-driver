@@ -2155,19 +2155,18 @@ class Connection:
         -------
         None:None
         """
-        _logger.debug("DataRow message received from BE")
         data_idx: int = 2
         row: typing.List = []
-        for desc in cursor.truncated_row_desc():
+        for func, scale in cursor.truncated_row_desc():
             vlen: int = i_unpack(data, data_idx)[0]
             data_idx += 4
             if vlen == -1:
                 row.append(None)
-            elif desc[0] in (numeric_in_binary, numeric_to_float_binary):
-                row.append(desc[0](data, data_idx, vlen, desc[1]))
+            elif scale is None:
+                row.append(func(data, data_idx, vlen))
                 data_idx += vlen
             else:
-                row.append(desc[0](data, data_idx, vlen))
+                row.append(func(data, data_idx, vlen, scale))
                 data_idx += vlen
         cursor._cached_rows.append(row)
 
@@ -2185,6 +2184,7 @@ class Connection:
         None:None
         """
         code = self.error = None
+        debug_enabled: bool = _logger.isEnabledFor(logging.DEBUG)
 
         while code != READY_FOR_QUERY:
             buffer = self._read(5)
@@ -2202,7 +2202,8 @@ class Connection:
                     )
 
             code, data_len = ci_unpack(buffer)
-            _logger.debug("Message received from BE with code %s length %s ", code, data_len)
+            if debug_enabled:
+                _logger.debug("Message received from BE with code %s length %s ", code, data_len)
             self.message_types[code](self._read(data_len - 4), cursor)
 
         if self.error is not None:
@@ -2222,6 +2223,7 @@ class Connection:
         None:None
         """
         code = self.error = None
+        debug_enabled: bool = _logger.isEnabledFor(logging.DEBUG)
         # read 5 bytes of message firstly
         buffer = self._read(5)
         if len(buffer) == 0:
@@ -2239,7 +2241,8 @@ class Connection:
         code, data_len = ci_unpack(buffer)
 
         while True:
-            _logger.debug("Message received from BE with code %s length %s ", code, data_len)
+            if debug_enabled:
+                _logger.debug("Message received from BE with code %s length %s ", code, data_len)
             if code == READY_FOR_QUERY:
                 # for last message
                 self.message_types[code](self._read(data_len - 4), cursor)
